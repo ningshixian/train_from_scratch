@@ -1,0 +1,9 @@
+[project]
+name = "modern-posttrain-lab"
+version = "0.1.0"
+description = "Minimal Modern LLM + Industrial Post-Training Lab (SFT -> DPO/SimPO -> GRPO/Dr.GRPO/DAPO/GSPO) for Apple Silicon MPS / CUDA / CPU"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "torch>=2.4",
+    "numpy>=1.26",
+]
