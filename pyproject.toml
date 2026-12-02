@@ -1,9 +1,14 @@
 [project]
 name = "modern-posttrain-lab"
-version = "0.1.0"
-description = "Minimal Modern LLM + Industrial Post-Training Lab (SFT -> DPO/SimPO -> GRPO/Dr.GRPO/DAPO/GSPO) for Apple Silicon MPS / CUDA / CPU"
+version = "0.2.0"
+description = "Minimal Modern LLM + 4-Week Industrial Post-Training Lab (SFT/LoRA -> SimPO/DPO/ORPO/IPO/KTO -> PPO -> GRPO/Dr.GRPO/DAPO/GSPO/CISPO -> Distill & Agentic RL)"
 requires-python = ">=3.11,<3.14"
 dependencies = [
     "torch>=2.4",
     "numpy>=1.26",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
 ]
