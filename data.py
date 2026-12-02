@@ -101,6 +101,59 @@ def pack_sft_examples(
     return tok_tensor, mask_tensor
 
 
+def pack_sft_with_positions(
+    examples: list[tuple[list[int], list[int]]],
+    context_length: int,
+    pad_id: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack SFT conversations into (N, context_length) blocks with per-doc position_ids and doc_ids."""
+    rows_x, rows_m, rows_p, rows_d = [], [], [], []
+    cur_x: list[int] = []
+    cur_m: list[int] = []
+    cur_p: list[int] = []
+    cur_d: list[int] = []
+    doc_idx = 0
+
+    def flush() -> None:
+        pad_len = context_length - len(cur_x)
+        rows_x.append(cur_x + [pad_id] * pad_len)
+        rows_m.append(cur_m + [0] * pad_len)
+        rows_p.append(cur_p + [0] * pad_len)
+        rows_d.append(cur_d + [0] * pad_len)
+
+    for ids, mask in examples:
+        ids, mask = ids[:context_length], mask[:context_length]
+        if cur_x and len(cur_x) + len(ids) > context_length:
+            flush()
+            cur_x, cur_m, cur_p, cur_d = [], [], [], []
+            doc_idx = 0
+        doc_idx += 1
+        cur_x.extend(ids)
+        cur_m.extend(mask)
+        cur_p.extend(range(len(ids)))
+        cur_d.extend([doc_idx] * len(ids))
+
+    if cur_x:
+        flush()
+    return (
+        torch.tensor(rows_x, dtype=torch.long),
+        torch.tensor(rows_m, dtype=torch.float32),
+        torch.tensor(rows_p, dtype=torch.long),
+        torch.tensor(rows_d, dtype=torch.long),
+    )
+
+
+def build_packing_mask(doc_ids: torch.Tensor) -> torch.Tensor:
+    """4D block-diagonal causal mask (B, 1, L, L); pad rows attend only to self to prevent NaN."""
+    L = doc_ids.size(1)
+    same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
+    valid_q = (doc_ids > 0)[:, :, None]
+    valid_k = (doc_ids > 0)[:, None, :]
+    causal = torch.tril(torch.ones((L, L), dtype=torch.bool, device=doc_ids.device))[None, :, :]
+    diag = torch.eye(L, dtype=torch.bool, device=doc_ids.device)[None, :, :]
+    return ((same_doc & valid_q & valid_k & causal) | ((~valid_q) & diag)).unsqueeze(1)
+
+
 def build_sft_examples(
     tok: ByteChatTokenizer,
     items: list[TaskItem],

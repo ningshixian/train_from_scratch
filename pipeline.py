@@ -19,10 +19,11 @@ import torch
 from data import (
     TaskItem,
     build_curriculum_dataset,
+    build_packing_mask,
     build_sft_examples,
     extract_answer,
     load_jsonl_tasks,
-    pack_sft_examples,
+    pack_sft_with_positions,
     verify_reward,
 )
 from losses import (
@@ -124,12 +125,16 @@ def run_sft(
     model.train()
 
     if use_packing:
-        packed_x, packed_m = pack_sft_examples(examples, context_length=model.cfg.context_length)
+        packed_x, packed_m, packed_pos, packed_doc = pack_sft_with_positions(
+            examples, context_length=model.cfg.context_length, pad_id=tok.pad_id
+        )
         n_rows = packed_x.size(0)
         for step in range(1, steps + 1):
             idx = torch.randint(0, n_rows, (min(batch_size, n_rows),))
             x, m = packed_x[idx].to(device), packed_m[idx].to(device)
-            loss = sft_loss(model(x), x, m) + model.moe_aux_loss()
+            pos = packed_pos[idx].to(device)
+            attn_mask = build_packing_mask(packed_doc[idx].to(device))
+            loss = sft_loss(model(x, position_ids=pos, attn_mask=attn_mask), x, m) + model.moe_aux_loss()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -257,9 +262,11 @@ def run_grpo(
     prompts_per_iter: int = 4,
     group_size: int = 6,
     max_new_tokens: int = 48,
+    mu_iterations: int = 2,
+    max_resample: int = 2,
     lr: float = 5e-5,
 ) -> None:
-    print(f"\n[Stage 3: RLVR ({variant.upper()})] iters={iterations}, G={group_size}")
+    print(f"\n[Stage 3: RLVR ({variant.upper()})] iters={iterations}, G={group_size}, mu={mu_iterations}")
     ref_model = copy.deepcopy(model).to(device).eval()
     for p in ref_model.parameters():
         p.requires_grad_(False)
@@ -289,51 +296,56 @@ def run_grpo(
 
     for it in range(1, iterations + 1):
         pool = curriculum_pools[1] if it <= warm_end else (curriculum_pools[2] if it <= mid_end else curriculum_pools[3])
-        batch_items = random.choices(pool, k=prompts_per_iter)
-        opt.zero_grad(set_to_none=True)
+        total_reward, informative, total_kl, total_clip = 0.0, 0, 0.0, 0.0
+        rollouts: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
 
-        total_reward, informative, total_kl, used_groups = 0.0, 0, 0.0, 0
-        for item in batch_items:
-            p_ids, _ = tok.encode_chat([{"role": "user", "content": item.prompt}], add_generation_prompt=True, enable_thinking=True)
-            prompt_t = torch.tensor([p_ids], dtype=torch.long, device=device).repeat(group_size, 1)
-            seqs, full_mask, _ = model.generate_with_logprobs(
-                prompt_t, max_new_tokens=max_new_tokens, eos_id=tok.eos_id, pad_id=tok.pad_id, temperature=0.9
-            )
-            P = prompt_t.size(1)
-            texts = [tok.decode(seqs[g, P:].tolist()) for g in range(group_size)]
-            rewards = torch.tensor([verify_reward(t, item.gold) for t in texts], dtype=torch.float32, device=device)
+        for _ in range(prompts_per_iter):
+            tries = 1 + (max_resample if filter_groups else 0)
+            for _ in range(tries):
+                item = random.choice(pool)
+                p_ids, _ = tok.encode_chat([{"role": "user", "content": item.prompt}], add_generation_prompt=True, enable_thinking=True)
+                prompt_t = torch.tensor([p_ids], dtype=torch.long, device=device).repeat(group_size, 1)
+                seqs, full_mask, _ = model.generate_with_logprobs(
+                    prompt_t, max_new_tokens=max_new_tokens, eos_id=tok.eos_id, pad_id=tok.pad_id, temperature=0.9
+                )
+                P = prompt_t.size(1)
+                texts = [tok.decode(seqs[g, P:].tolist()) for g in range(group_size)]
+                rewards = torch.tensor([verify_reward(t, item.gold) for t in texts], dtype=torch.float32, device=device)
 
-            total_reward += rewards.mean().item()
-            has_spread = rewards.std(unbiased=False).item() > 1e-6
-            informative += int(has_spread)
-            if filter_groups and not has_spread:
-                continue
+                total_reward += rewards.mean().item()
+                has_spread = rewards.std(unbiased=False).item() > 1e-6
+                if filter_groups and not has_spread:
+                    continue
+                informative += int(has_spread)
+                adv = group_advantages(rewards, group_size, scale=adv_norm)  # type: ignore[arg-type]
+                with torch.no_grad():
+                    old_logp, resp_mask = compute_token_logprobs(model, seqs, full_mask)
+                    ref_logp, _ = compute_token_logprobs(ref_model, seqs, full_mask)
+                rollouts.append((seqs, full_mask, resp_mask, old_logp, ref_logp, adv))
+                break
 
-            adv = group_advantages(rewards, group_size, scale=adv_norm)  # type: ignore[arg-type]
-            with torch.no_grad():
-                old_logp, resp_mask = compute_token_logprobs(model, seqs, full_mask)
-                ref_logp, _ = compute_token_logprobs(ref_model, seqs, full_mask)
-
+        if rollouts:
             model.train()
-            new_logp, _ = compute_token_logprobs(model, seqs, full_mask)
-            loss, stats = grpo_loss(
-                new_logp, old_logp, ref_logp, adv, resp_mask,
-                clip=clip, clip_high=clip_high, kl_coef=kl_coef,
-                loss_agg=loss_agg, ratio_level=ratio_level, use_cispo=use_cispo, max_len=max_new_tokens,  # type: ignore[arg-type]
-            )
-            (loss / prompts_per_iter).backward()
-            total_kl += stats["kl"]
-            used_groups += 1
-
-        if used_groups > 0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            for _ in range(mu_iterations):
+                opt.zero_grad(set_to_none=True)
+                for seqs, full_mask, resp_mask, old_logp, ref_logp, adv in rollouts:
+                    new_logp, _ = compute_token_logprobs(model, seqs, full_mask)
+                    loss, stats = grpo_loss(
+                        new_logp, old_logp, ref_logp, adv, resp_mask,
+                        clip=clip, clip_high=clip_high, kl_coef=kl_coef,
+                        loss_agg=loss_agg, ratio_level=ratio_level, use_cispo=use_cispo, max_len=max_new_tokens,  # type: ignore[arg-type]
+                    )
+                    (loss / len(rollouts)).backward()
+                    total_kl += stats["kl"] / (len(rollouts) * mu_iterations)
+                    total_clip += stats["clipfrac"] / (len(rollouts) * mu_iterations)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
 
         if it % 10 == 0 or it == iterations:
             print(
                 f"  iter {it:3d}/{iterations} (L{pool[0].level}) | "
-                f"reward={total_reward / prompts_per_iter:.3f} | "
-                f"informative={informative / prompts_per_iter:.2f} | kl={total_kl / max(used_groups, 1):.4f}"
+                f"reward={total_reward / max(prompts_per_iter, 1):.3f} | "
+                f"informative={informative}/{prompts_per_iter} | kl={total_kl:.4f} | clip={total_clip:.3f}"
             )
 
 

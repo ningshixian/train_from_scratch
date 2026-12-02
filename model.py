@@ -74,8 +74,8 @@ def precompute_rope(head_dim: int, max_len: int, theta: float = 10_000.0) -> tup
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     x1, x2 = x[..., ::2], x[..., 1::2]
-    c = cos[None, None, :, :].to(x.dtype)
-    s = sin[None, None, :, :].to(x.dtype)
+    c = (cos[:, None, :, :] if cos.ndim == 3 else cos[None, None, :, :]).to(x.dtype)
+    s = (sin[:, None, :, :] if sin.ndim == 3 else sin[None, None, :, :]).to(x.dtype)
     out = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
     return out.flatten(-2)
 
@@ -119,6 +119,7 @@ class GroupedQueryAttention(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cache: KVCache | None = None,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, T, _ = x.shape
         q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
@@ -135,8 +136,17 @@ class GroupedQueryAttention(nn.Module):
             k = k.repeat_interleave(self.n_rep, dim=1)
             v = v.repeat_interleave(self.n_rep, dim=1)
 
-        is_causal = (cache is None) or (cache.length == 0 and T > 1)
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+        if attn_mask is not None:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
+        elif cache is not None and cache.length > 0 and T > 1:
+            # Incremental multi-token prefill: preserve causal order over past + new tokens
+            past = cache.length
+            q_pos = torch.arange(past, past + T, device=q.device)[:, None]
+            k_pos = torch.arange(0, past + T, device=q.device)[None, :]
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=(k_pos <= q_pos))
+        else:
+            is_causal = (cache is None and T > 1) or (cache is not None and cache.length == 0 and T > 1)
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
         return self.o_proj(y.transpose(1, 2).reshape(B, T, self.n_head * self.head_dim))
 
 
@@ -203,8 +213,9 @@ class ModernBlock(nn.Module):
         cos: torch.Tensor,
         sin: torch.Tensor,
         cache: KVCache | None = None,
+        attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), cos, sin, cache)
+        x = x + self.attn(self.norm1(x), cos, sin, cache, attn_mask=attn_mask)
         x = x + self.mlp(self.norm2(x))
         return x
 
@@ -238,15 +249,26 @@ class ModernLLM(nn.Module):
             elif p.dim() >= 2:
                 nn.init.normal_(p, mean=0.0, std=std)
 
-    def forward_hidden(self, idx: torch.Tensor, cache: KVCache | None = None) -> torch.Tensor:
+    def forward_hidden(
+        self,
+        idx: torch.Tensor,
+        cache: KVCache | None = None,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         T = idx.size(1)
         start = cache.length if cache is not None else 0
-        assert start + T <= self.cfg.context_length, "Sequence exceeds context_length"
-        cos = self.rope_cos[start : start + T]
-        sin = self.rope_sin[start : start + T]
+        if position_ids is not None:
+            assert int(position_ids.max().item()) < self.cfg.context_length, "Position ID exceeds context_length"
+            cos = self.rope_cos[position_ids]
+            sin = self.rope_sin[position_ids]
+        else:
+            assert start + T <= self.cfg.context_length, "Sequence exceeds context_length"
+            cos = self.rope_cos[start : start + T]
+            sin = self.rope_sin[start : start + T]
         x = self.token_embed(idx)
         for block in self.blocks:
-            x = block(x, cos, sin, cache)
+            x = block(x, cos, sin, cache, attn_mask=attn_mask)
         if cache is not None:
             cache.length += T
         if self.cfg.n_experts > 0:
@@ -256,8 +278,14 @@ class ModernLLM(nn.Module):
             self.aux_loss = None
         return self.final_norm(x)
 
-    def forward(self, idx: torch.Tensor, cache: KVCache | None = None) -> torch.Tensor:
-        return self.lm_head(self.forward_hidden(idx, cache))
+    def forward(
+        self,
+        idx: torch.Tensor,
+        cache: KVCache | None = None,
+        position_ids: torch.Tensor | None = None,
+        attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.lm_head(self.forward_hidden(idx, cache, position_ids=position_ids, attn_mask=attn_mask))
 
     def moe_aux_loss(self) -> torch.Tensor:
         if self.aux_loss is None:

@@ -316,10 +316,12 @@ def distillation_loss(
     loss_mask: torch.Tensor,
     alpha: float = 0.3,
     temperature: float = 1.5,
+    jsd_beta: float = 0.0,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """
-    Masked Knowledge Distillation: alpha * CE(student, labels) + (1 - alpha) * T^2 * KL(teacher || student).
-    Operates strictly on assistant tokens (loss_mask == 1).
+    Masked Knowledge Distillation: alpha * CE(student, labels) + (1 - alpha) * T^2 * JSD_beta.
+    jsd_beta=0.0 -> Forward KL(teacher||student); jsd_beta=1.0 -> Reverse KL(student||teacher);
+    0 < jsd_beta < 1 -> Generalized JSD. Operates strictly on assistant tokens (loss_mask == 1).
     """
     s_shift = student_logits[:, :-1, :].float()
     t_shift = teacher_logits[:, :-1, :].float()
@@ -331,8 +333,16 @@ def distillation_loss(
     ce_val = (ce * mask).sum() / denom
 
     s_logp = F.log_softmax(s_shift / temperature, dim=-1)
-    t_prob = F.softmax(t_shift / temperature, dim=-1).detach()
-    kl_tok = F.kl_div(s_logp, t_prob, reduction="none").sum(dim=-1)
+    t_logp = F.log_softmax(t_shift.detach() / temperature, dim=-1)
+    s_prob = s_logp.exp()
+    t_prob = t_logp.exp()
+    if jsd_beta <= 0.0:
+        kl_tok = (t_prob * (t_logp - s_logp)).sum(dim=-1)
+    elif jsd_beta >= 1.0:
+        kl_tok = (s_prob * (s_logp - t_logp)).sum(dim=-1)
+    else:
+        m_logp = (jsd_beta * s_prob + (1.0 - jsd_beta) * t_prob).clamp_min(1e-8).log()
+        kl_tok = jsd_beta * (s_prob * (s_logp - m_logp)).sum(dim=-1) + (1.0 - jsd_beta) * (t_prob * (t_logp - m_logp)).sum(dim=-1)
     kl_val = (temperature ** 2) * (kl_tok * mask).sum() / denom
 
     total = alpha * ce_val + (1.0 - alpha) * kl_val

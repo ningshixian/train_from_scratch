@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import torch
 
-from data import build_curriculum_dataset, build_sft_examples, extract_answer, pack_sft_examples, verify_reward
+from data import (
+    build_curriculum_dataset,
+    build_packing_mask,
+    build_sft_examples,
+    extract_answer,
+    pack_sft_examples,
+    pack_sft_with_positions,
+    verify_reward,
+)
 from eval_suite import pass_at_k
 from losses import (
     bradley_terry_loss,
@@ -20,7 +28,7 @@ from losses import (
     sft_loss,
     simpo_loss,
 )
-from model import ModernLLM, ModernLLMConfig, apply_lora, merge_lora
+from model import KVCache, ModernLLM, ModernLLMConfig, apply_lora, merge_lora
 from optim import build_optimizer, lr_multiplier
 from stage_agent_rl import parse_tool_calls, safe_calc
 from tokenizer_chat import ByteChatTokenizer
@@ -49,6 +57,31 @@ def test_packing_and_sft_loss():
     model = ModernLLM(cfg)
     loss = sft_loss(model(x[:2]), x[:2], m[:2])
     assert torch.isfinite(loss) and loss.item() > 0
+
+    # 4D packing block-diagonal mask & position reset prevent cross-doc leakage and NaN on pad
+    px, pm, ppos, pdoc = pack_sft_with_positions(examples[:6], context_length=64, pad_id=tok.pad_id)
+    assert ppos[0, 0].item() == 0
+    attn_mask = build_packing_mask(pdoc[:1])
+    model.eval()
+    with torch.no_grad():
+        logits_a = model(px[:1], position_ids=ppos[:1], attn_mask=attn_mask)
+        doc1_end = int((pdoc[0] == 1).sum().item())
+        px_mod = px[:1].clone()
+        px_mod[0, doc1_end] = (px_mod[0, doc1_end] + 1) % tok.vocab_size
+        logits_b = model(px_mod, position_ids=ppos[:1], attn_mask=attn_mask)
+        assert torch.isfinite(logits_a).all()
+        assert torch.allclose(logits_a[:, :doc1_end], logits_b[:, :doc1_end], atol=1e-5)
+
+    # Incremental multi-token prefill (cache.length > 0, T > 1) must stay strictly causal
+    cache_a, cache_b = KVCache(cfg.n_layers), KVCache(cfg.n_layers)
+    with torch.no_grad():
+        _ = model(px[:1, :4], cache=cache_a)
+        _ = model(px[:1, :4], cache=cache_b)
+        chunk_b = px[:1, 4:8].clone()
+        chunk_b[0, -1] = (chunk_b[0, -1] + 1) % tok.vocab_size
+        out_a = model(px[:1, 4:8], cache=cache_a)
+        out_b = model(chunk_b, cache=cache_b)
+        assert torch.allclose(out_a[:, :-1], out_b[:, :-1], atol=1e-5)
 
 
 def test_lora_merge_exact_equivalence():
@@ -91,6 +124,9 @@ def test_preference_losses_and_distill():
     mask = torch.ones(2, 8)
     d_loss, stats = distillation_loss(s_log, t_log, toks, mask)
     assert torch.isfinite(d_loss) and stats["kl"] >= 0.0
+    for jb in (0.5, 1.0):
+        j_loss, j_stats = distillation_loss(s_log, t_log, toks, mask, jsd_beta=jb)
+        assert torch.isfinite(j_loss) and j_stats["kl"] >= 0.0
 
 
 def test_ppo_and_grpo_variants():

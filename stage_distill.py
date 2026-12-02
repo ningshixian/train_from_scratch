@@ -37,9 +37,10 @@ def run_distillation(
     batch_size: int = 8,
     alpha: float = 0.3,
     temperature: float = 1.5,
+    jsd_beta: float = 0.0,
     lr: float = 5e-4,
 ) -> ModernLLM:
-    print(f"\n[Distillation] alpha={alpha}, T={temperature}, steps={steps}")
+    print(f"\n[Distillation] alpha={alpha}, T={temperature}, jsd_beta={jsd_beta}, steps={steps}")
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
@@ -56,7 +57,7 @@ def run_distillation(
         with torch.no_grad():
             t_logits = teacher(x)
         s_logits = student(x)
-        loss, stats = distillation_loss(s_logits, t_logits, x, m, alpha=alpha, temperature=temperature)
+        loss, stats = distillation_loss(s_logits, t_logits, x, m, alpha=alpha, temperature=temperature, jsd_beta=jsd_beta)
         loss = loss + student.moe_aux_loss()
 
         opt.zero_grad(set_to_none=True)
@@ -76,6 +77,7 @@ def main() -> None:
     parser.add_argument("--out_ckpt", default="checkpoints/distill.pt")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--steps", type=int, default=120)
+    parser.add_argument("--jsd_beta", type=float, default=0.0, help="0=Forward KL, 1=Reverse KL, 0.5=JSD")
     args = parser.parse_args()
 
     device = resolve_device(args.device)
@@ -111,7 +113,7 @@ def main() -> None:
         s_cfg = ModernLLMConfig(vocab_size=tok.vocab_size, context_length=192, n_embed=192, n_head=6, n_kv_head=2, n_layers=4)
         student = ModernLLM(s_cfg).to(device)
 
-    distilled = run_distillation(teacher, student, tokens, masks, device=device, steps=args.steps)
+    distilled = run_distillation(teacher, student, tokens, masks, device=device, steps=args.steps, jsd_beta=args.jsd_beta)
     save_checkpoint(distilled, args.out_ckpt, stage="distill")
     print(f"Saved distilled student checkpoint -> {args.out_ckpt}")
 
